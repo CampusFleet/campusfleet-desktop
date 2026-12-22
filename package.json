@@ -6,7 +6,7 @@
   "type": "commonjs",
   "scripts": {
     "start": "electron .",
-    "check": "node --check main.js && node --check preload.js",
+    "check": "node --check main.js && node --check preload.js && node --check lib/snapshot.js",
     "build:win": "electron-builder --win",
     "build:mac": "electron-builder --mac",
     "build:linux": "electron-builder --linux"
@@ -35,6 +35,7 @@
     "files": [
       "main.js",
       "preload.js",
+      "lib/snapshot.js",
       "offline.html",
       "package.json"
     ],

@@ -2,46 +2,324 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>CampusFleet — Offline</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+    <title>CampusFleet — Offline snapshot</title>
     <style>
+      :root {
+        --bg: #f5f3ff;
+        --card: #ffffff;
+        --border: #e5e7eb;
+        --text: #111827;
+        --muted: #6b7280;
+        --brand: #6d28d9;
+        --brand-soft: #ede9fe;
+        --amber-bg: #fffbeb;
+        --amber-border: #fcd34d;
+        --amber-text: #92400e;
+      }
+      * { box-sizing: border-box; }
       body {
         margin: 0;
-        min-height: 100vh;
-        display: flex;
-        align-items: center;
-        justify-content: center;
+        min-height: 100dvh;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-        background: #f5f3ff;
-        color: #111827;
+        background: var(--bg);
+        color: var(--text);
+        padding: 20px;
       }
-      .card {
-        background: #fff;
-        border: 1px solid #e9d5ff;
-        border-radius: 18px;
-        padding: 32px;
-        max-width: 380px;
-        text-align: center;
+      .shell {
+        max-width: 960px;
+        margin: 0 auto;
+        display: grid;
+        gap: 16px;
       }
-      h1 { margin: 0 0 8px; font-size: 22px; }
-      p { margin: 0 0 20px; color: #6b7280; font-size: 14px; line-height: 1.5; }
+      .banner {
+        background: var(--amber-bg);
+        border: 1px solid var(--amber-border);
+        border-radius: 16px;
+        padding: 16px 18px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .banner h1 { margin: 0; font-size: 18px; color: var(--amber-text); }
+      .banner p { margin: 4px 0 0; font-size: 13px; color: #78350f; }
+      .actions { display: flex; flex-wrap: wrap; gap: 8px; }
       button {
-        background: #6d28d9;
-        color: #fff;
         border: 0;
         border-radius: 10px;
-        padding: 12px 20px;
-        font-size: 14px;
+        padding: 10px 16px;
+        font-size: 13px;
         font-weight: 600;
         cursor: pointer;
       }
-      button:hover { background: #5b21b6; }
+      .btn-primary { background: var(--brand); color: #fff; }
+      .btn-primary:hover { background: #5b21b6; }
+      .btn-secondary { background: #fff; color: var(--text); border: 1px solid #d1d5db; }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 18px;
+      }
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+        gap: 10px;
+      }
+      .stat {
+        background: #f9fafb;
+        border: 1px solid #f3f4f6;
+        border-radius: 12px;
+        padding: 12px;
+      }
+      .stat-val { font-size: 24px; font-weight: 800; color: var(--brand); }
+      .stat-lbl { font-size: 12px; color: var(--muted); margin-top: 2px; }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+        gap: 16px;
+      }
+      h2 { margin: 0 0 10px; font-size: 15px; }
+      input {
+        width: 100%;
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid #d1d5db;
+        font-size: 13px;
+      }
+      ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+      li {
+        background: #f9fafb;
+        border: 1px solid #f3f4f6;
+        border-radius: 10px;
+        padding: 10px 12px;
+        font-size: 13px;
+      }
+      .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+      .empty { text-align: center; padding: 28px 12px; color: var(--muted); font-size: 14px; }
+      .snapshot-grid { display: grid; gap: 16px; }
+      .hidden { display: none; }
     </style>
   </head>
   <body>
-    <div class="card">
-      <h1>You are offline</h1>
-      <p>CampusFleet could not reach the server. Check your internet connection and try again.</p>
-      <button onclick="location.href='https://campusfleet.vercel.app'">Retry</button>
-    </div>
+    <main class="shell">
+      <section class="banner">
+        <div>
+          <h1>You are offline — showing saved snapshot</h1>
+          <p id="status-line">Checking connection…</p>
+        </div>
+        <div class="actions">
+          <button id="retry-btn" class="btn-primary" type="button">Retry now</button>
+          <button id="clear-btn" class="btn-secondary" type="button">Clear cache</button>
+        </div>
+      </section>
+
+      <section id="empty-card" class="card empty hidden">
+        No saved snapshot is available on this computer yet. Sign in while online and CampusFleet will keep a read-only summary of shifts, routes, buses, and stops here for outages.
+      </section>
+
+      <section id="snapshot-view" class="snapshot-grid hidden">
+        <div class="card">
+          <h2 id="meta-heading">Saved fleet summary</h2>
+          <div class="stats" id="stats-grid"></div>
+        </div>
+
+        <div class="card">
+          <input id="search-input" type="search" placeholder="Filter buses, routes, shifts, or stops…" />
+        </div>
+
+        <div class="grid">
+          <div class="card">
+            <h2>Shifts</h2>
+            <ul id="shifts-list"></ul>
+          </div>
+          <div class="card">
+            <h2>Routes</h2>
+            <ul id="routes-list"></ul>
+          </div>
+          <div class="card">
+            <h2>Buses</h2>
+            <ul id="buses-list"></ul>
+          </div>
+          <div class="card">
+            <h2>Today's trips</h2>
+            <ul id="trips-list"></ul>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script>
+      (function () {
+        const api = window.campusfleetDesktop;
+        const statusLine = document.getElementById("status-line");
+        const retryBtn = document.getElementById("retry-btn");
+        const clearBtn = document.getElementById("clear-btn");
+        const emptyCard = document.getElementById("empty-card");
+        const snapshotView = document.getElementById("snapshot-view");
+        const metaHeading = document.getElementById("meta-heading");
+        const statsGrid = document.getElementById("stats-grid");
+        const searchInput = document.getElementById("search-input");
+        const shiftsList = document.getElementById("shifts-list");
+        const routesList = document.getElementById("routes-list");
+        const busesList = document.getElementById("buses-list");
+        const tripsList = document.getElementById("trips-list");
+
+        let currentSnapshot = null;
+        let countdown = 10;
+
+        function clearNode(node) {
+          while (node.firstChild) node.removeChild(node.firstChild);
+        }
+
+        function addRow(list, title, subtitle) {
+          const li = document.createElement("li");
+          const t = document.createElement("div");
+          t.style.fontWeight = "600";
+          t.textContent = title;
+          li.appendChild(t);
+          if (subtitle) {
+            const s = document.createElement("div");
+            s.className = "sub";
+            s.textContent = subtitle;
+            li.appendChild(s);
+          }
+          list.appendChild(li);
+        }
+
+        function renderEmptyList(list, text) {
+          const li = document.createElement("li");
+          li.className = "sub";
+          li.textContent = text;
+          list.appendChild(li);
+        }
+
+        function formatSaved(iso) {
+          if (!iso) return "unknown time";
+          const ms = Date.parse(iso);
+          if (!Number.isFinite(ms)) return "unknown time";
+          return new Date(ms).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" });
+        }
+
+        function renderSnapshot(snap) {
+          currentSnapshot = snap;
+          if (!snap) {
+            emptyCard.classList.remove("hidden");
+            snapshotView.classList.add("hidden");
+            updateStatus();
+            return;
+          }
+          emptyCard.classList.add("hidden");
+          snapshotView.classList.remove("hidden");
+          metaHeading.textContent = snap.scope === "manage"
+            ? "Saved fleet summary"
+            : "Saved transit schedule";
+
+          clearNode(statsGrid);
+          const statPairs = [
+            ["Buses", snap.counts?.buses ?? 0],
+            ["Routes", snap.counts?.routes ?? 0],
+            ["Shifts", snap.counts?.shifts ?? 0],
+            ["Stops", snap.counts?.stops ?? 0],
+            ["Trips", snap.counts?.trips ?? 0],
+          ];
+          for (const [label, value] of statPairs) {
+            const box = document.createElement("div");
+            box.className = "stat";
+            const v = document.createElement("div");
+            v.className = "stat-val";
+            v.textContent = String(value);
+            const l = document.createElement("div");
+            l.className = "stat-lbl";
+            l.textContent = label;
+            box.appendChild(v);
+            box.appendChild(l);
+            statsGrid.appendChild(box);
+          }
+          renderLists();
+          updateStatus();
+        }
+
+        function renderLists() {
+          const snap = currentSnapshot;
+          if (!snap) return;
+          const q = (searchInput.value || "").trim().toLowerCase();
+          const match = (s) => !q || String(s || "").toLowerCase().includes(q);
+
+          clearNode(shiftsList);
+          const shifts = (snap.shifts || []).filter((s) => match(s.name + " " + s.direction + " " + s.startTime));
+          if (!shifts.length) renderEmptyList(shiftsList, "No shifts in snapshot.");
+          for (const s of shifts.slice(0, 30)) {
+            addRow(shiftsList, s.name || "Shift", [s.startTime && s.endTime ? s.startTime + " – " + s.endTime : s.startTime, s.direction].filter(Boolean).join(" · "));
+          }
+
+          clearNode(routesList);
+          const routes = (snap.routes || []).filter((r) => match(r.name + " " + r.routeKind));
+          if (!routes.length) renderEmptyList(routesList, "No routes in snapshot.");
+          for (const r of routes.slice(0, 40)) {
+            addRow(routesList, r.name || "Route", [r.routeKind, r.stopCount != null ? r.stopCount + " stops" : ""].filter(Boolean).join(" · "));
+          }
+
+          clearNode(busesList);
+          const buses = (snap.buses || []).filter((b) => match("bus " + b.busNumber + " " + b.registrationNo + " " + b.status));
+          if (!buses.length) renderEmptyList(busesList, "No buses in snapshot.");
+          for (const b of buses.slice(0, 50)) {
+            const label = b.busNumber != null ? "Bus " + b.busNumber : "Bus";
+            addRow(busesList, label, [b.registrationNo, b.capacity != null ? b.capacity + " seats" : "", b.status].filter(Boolean).join(" · "));
+          }
+
+          clearNode(tripsList);
+          const trips = (snap.trips || []).filter((t) => match("bus " + t.busNumber + " " + t.routeName + " " + t.shiftName + " " + t.status));
+          if (!trips.length) renderEmptyList(tripsList, "No trips in snapshot.");
+          for (const t of trips.slice(0, 40)) {
+            const label = [t.busNumber != null ? "Bus " + t.busNumber : "Trip", t.shiftName].filter(Boolean).join(" · ");
+            addRow(tripsList, label, [t.routeName, t.date, t.status].filter(Boolean).join(" · "));
+          }
+        }
+
+        function updateStatus() {
+          const savedText = currentSnapshot?.savedAt ? "Last saved " + formatSaved(currentSnapshot.savedAt) + " · " : "";
+          statusLine.textContent = savedText + "Retrying in " + countdown + "s…";
+        }
+
+        async function tryReconnect() {
+          statusLine.textContent = "Reconnecting…";
+          const ok = api?.retryOnline ? await api.retryOnline() : false;
+          if (!ok) {
+            countdown = 10;
+            updateStatus();
+          }
+        }
+
+        retryBtn.addEventListener("click", () => void tryReconnect());
+        clearBtn.addEventListener("click", async () => {
+          if (api?.clearOfflineSnapshot) await api.clearOfflineSnapshot();
+          renderSnapshot(null);
+        });
+        searchInput.addEventListener("input", renderLists);
+
+        if (api?.getOfflineSnapshot) {
+          void api.getOfflineSnapshot().then(renderSnapshot);
+        } else {
+          renderSnapshot(null);
+        }
+        if (api?.onSnapshotUpdated) {
+          api.onSnapshotUpdated(renderSnapshot);
+        }
+
+        setInterval(() => {
+          countdown -= 1;
+          if (countdown <= 0) {
+            countdown = 10;
+            void tryReconnect();
+          } else {
+            updateStatus();
+          }
+        }, 1000);
+      })();
+    </script>
   </body>
 </html>
