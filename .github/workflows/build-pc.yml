@@ -17,7 +17,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Pin macos-15-intel to avoid hosted macOS arm64 queue outages; electron-builder cross-builds both arm64 and x64 DMGs/ZIPs.
         os: [windows-latest, macos-15-intel, ubuntu-latest]
     permissions:
       contents: write
@@ -35,8 +34,11 @@ jobs:
       - name: Install dependencies
         run: npm ci || npm install
 
-      - name: Syntax check
+      - name: Typecheck and syntax check
         run: npm run check
+
+      - name: Build native desktop UI
+        run: npm run build:renderer
 
       - name: Bump version
         run: npm version 1.0.${{ github.run_number }} --no-git-tag-version --allow-same-version
