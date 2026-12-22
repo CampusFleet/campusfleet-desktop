@@ -13,11 +13,12 @@ concurrency:
 jobs:
   build:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        # Pin macos-15-intel to avoid hosted macOS arm64 queue outages; electron-builder cross-builds both arm64 and x64 DMGs/ZIPs.
+        os: [windows-latest, macos-15-intel, ubuntu-latest]
     permissions:
       contents: write
 
@@ -46,11 +47,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build macOS app
-        if: matrix.os == 'macos-latest'
+      - name: Build macOS apps (Apple Silicon + Intel)
+        if: matrix.os == 'macos-15-intel'
         run: npx electron-builder --mac --publish never
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
 
       - name: Build Linux AppImage
         if: matrix.os == 'ubuntu-latest'
