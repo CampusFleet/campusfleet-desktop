@@ -1,18 +1,19 @@
 {
   "name": "campusfleet-desktop",
   "version": "1.0.0",
-  "description": "CampusFleet desktop app for staff, managers, and administrators.",
+  "description": "CampusFleet desktop app: the CampusFleet web platform in a secure native window.",
   "main": "main.js",
   "type": "commonjs",
   "scripts": {
-    "start": "npm run build:renderer && electron .",
+    "start": "electron .",
+    "test": "node --test test/*.test.js",
+    "typecheck": "tsc --noEmit",
+    "check": "node --check main.js && node --check preload.js && node --check offline.js && node --check lib/url-policy.js && node --check lib/permissions.js && node --check lib/window-state.js && node --check lib/snapshot.js && npm test && npm run typecheck",
     "dev:renderer": "vite",
     "build:renderer": "vite build",
-    "typecheck": "tsc --noEmit",
-    "check": "node --check main.js && node --check preload.js && node --check lib/snapshot.js && npm run typecheck",
-    "build:win": "npm run build:renderer && electron-builder --win",
-    "build:mac": "npm run build:renderer && electron-builder --mac",
-    "build:linux": "npm run build:renderer && electron-builder --linux"
+    "build:win": "electron-builder --win",
+    "build:mac": "electron-builder --mac",
+    "build:linux": "electron-builder --linux"
   },
   "dependencies": {
     "electron-updater": "^6.8.9",
@@ -49,12 +50,21 @@
     "files": [
       "main.js",
       "preload.js",
-      "lib/snapshot.js",
-      "dist-renderer/**/*",
-      "assets/icon.png",
+      "lib/**/*.js",
       "offline.html",
+      "offline.js",
+      "assets/icon.png",
       "package.json"
     ],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableCookieEncryption": true,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "onlyLoadAppFromAsar": true,
+      "grantFileProtocolExtraPrivileges": false,
+      "resetAdHocDarwinSignature": true
+    },
     "protocols": [
       {
         "name": "CampusFleet",
@@ -87,7 +97,12 @@
       ],
       "identity": "-",
       "hardenedRuntime": false,
-      "category": "public.app-category.education"
+      "category": "public.app-category.education",
+      "extendInfo": {
+        "NSCameraUsageDescription": "CampusFleet uses the camera for face check-in and the bus gate camera.",
+        "NSLocationWhenInUseUsageDescription": "CampusFleet uses your location when you share it in chat or set your home stop.",
+        "NSLocationUsageDescription": "CampusFleet uses your location when you share it in chat or set your home stop."
+      }
     },
     "dmg": {
       "sign": false

@@ -1,594 +1,973 @@
+/**
+ * CampusFleet desktop: a hardened Electron shell around the production web app.
+ *
+ * The main window loads the platform (CAMPUSFLEET_WEB_URL) so every role and page
+ * works exactly as on the website. The shell adds native extras: Google sign-in via
+ * the system browser, tray, menu, notifications focus, window state, auto-update,
+ * offline page with a saved fleet snapshot, and campusfleet-desktop:// deep links.
+ *
+ * Security model: see README.md ("Security model").
+ */
+const crypto = require("crypto");
 const fs = require("fs");
-const os = require("os");
 const path = require("path");
 const {
   app,
   BrowserWindow,
   Menu,
+  Notification,
   Tray,
+  clipboard,
   dialog,
   ipcMain,
   nativeImage,
   nativeTheme,
-  safeStorage,
+  net,
+  protocol,
+  screen,
+  session,
   shell,
+  systemPreferences,
 } = require("electron");
 const { autoUpdater } = require("electron-updater");
 const { sanitizeClientState } = require("./lib/snapshot");
+const policy = require("./lib/url-policy");
+const { decidePermissionRequest, decidePermissionCheck } = require("./lib/permissions");
+const { restoreBounds, serializeState, MIN_SIZE } = require("./lib/window-state");
 
-const API_BASE_URL = (process.env.CAMPUSFLEET_WEB_URL || "https://campusfleet.vercel.app").replace(/\/+$/, "");
-const DESKTOP_SCHEME = "campusfleet-desktop";
-const RENDERER_HTML = path.join(__dirname, "dist-renderer", "index.html");
-const OFFLINE_HTML = path.join(__dirname, "offline.html");
+// ─── Configuration ─────────────────────────────────────────────────────────
+
+let WEB_ORIGIN;
+try {
+  WEB_ORIGIN = policy.resolveWebOrigin(process.env.CAMPUSFLEET_WEB_URL);
+} catch (err) {
+  dialog.showErrorBox("CampusFleet", String(err && err.message ? err.message : err));
+  app.exit(1);
+}
+const WEB_HOST = WEB_ORIGIN ? new URL(WEB_ORIGIN).hostname : "";
+const DESKTOP_SCHEME = policy.DESKTOP_SCHEME;
+// Must match COOKIE_NAME in platform src/lib/jwt.ts.
+const SESSION_COOKIE = "campusfleet_session";
+
+// Local pages are served from a private, privileged scheme instead of file://.
+const LOCAL_SCHEME = "cf-shell";
+const LOCAL_HOST = "local";
+const OFFLINE_URL = `${LOCAL_SCHEME}://${LOCAL_HOST}/offline.html`;
+const LOCAL_FILES = {
+  "/offline.html": { file: "offline.html", type: "text/html; charset=utf-8" },
+  "/offline.js": { file: "offline.js", type: "text/javascript; charset=utf-8" },
+  "/icon.png": { file: path.join("assets", "icon.png"), type: "image/png" },
+};
+const LOCAL_CSP =
+  "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
+  "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
 const ICON_PATH = path.join(__dirname, "assets", "icon.png");
 const SNAPSHOT_INTERVAL_MS = 5 * 60 * 1000;
+const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const GOOGLE_SIGNIN_WINDOW_MS = 10 * 60 * 1000;
+const isMac = process.platform === "darwin";
+const isWindows = process.platform === "win32";
 
+// Chromium network errors that mean "can't reach the server" (net/base/net_error_list.h).
+// -3 ABORTED (a newer navigation replaced this one) and -20 BLOCKED_BY_CLIENT (our own
+// Google block) are deliberately not here.
+const OFFLINE_ERRORS = new Set([-7, -21, -100, -101, -102, -103, -104, -105, -106, -109, -118, -130, -137, -324]);
+
+/** @type {BrowserWindow | null} */
 let mainWindow = null;
+/** @type {Tray | null} */
 let tray = null;
-let syncTimer = null;
-let currentSession = null;
-let inFlightRefresh = null;
+let quitting = false;
+/** @type {string | null} */
+let lastPlatformUrl = null;
+/** @type {NodeJS.Timeout | null} */
+let snapshotTimer = null;
+/** @type {NodeJS.Timeout | null} */
+let snapshotSoonTimer = null;
+/** @type {NodeJS.Timeout | null} */
+let updateTimer = null;
+let manualUpdateCheck = false;
+let googleSignInStartedAt = 0;
+let lastGoogleOpenAt = 0;
+/** @type {string[]} */
+const pendingDeepLinks = [];
 
-function sessionFilePath() {
-  return path.join(app.getPath("userData"), "session.bin");
-}
+// ─── Small file stores in userData ─────────────────────────────────────────
 
-function prefsFilePath() {
-  return path.join(app.getPath("userData"), "prefs.json");
-}
+const prefsFile = () => path.join(app.getPath("userData"), "prefs.json");
+const snapshotFile = () => path.join(app.getPath("userData"), "offline-snapshot.json");
 
-function snapshotFilePath() {
-  return path.join(app.getPath("userData"), "offline-snapshot.json");
-}
-
-function deviceLabel() {
-  const plat = process.platform === "darwin" ? "macOS" : process.platform === "win32" ? "Windows" : "Linux";
-  return `${plat} Desktop (${os.arch()})`.slice(0, 120);
-}
-
-function readPrefs() {
+function readJson(file) {
   try {
-    const p = prefsFilePath();
-    if (!fs.existsSync(p)) return {};
-    const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function writePrefs(patch) {
-  try {
-    const next = { ...readPrefs(), ...patch };
-    const p = prefsFilePath();
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, JSON.stringify(next), "utf8");
-    return next;
-  } catch {
-    return readPrefs();
-  }
-}
-
-function loadSession() {
-  try {
-    const p = sessionFilePath();
-    if (!fs.existsSync(p)) return null;
-    const raw = fs.readFileSync(p);
-    let jsonStr;
-    if (safeStorage.isEncryptionAvailable()) {
-      jsonStr = safeStorage.decryptString(raw);
-    } else {
-      jsonStr = raw.toString("utf8");
-    }
-    const parsed = JSON.parse(jsonStr);
-    if (!parsed?.accessToken || !parsed?.refreshToken || !parsed?.user) return null;
-    currentSession = parsed;
-    return parsed;
-  } catch {
-    currentSession = null;
-    return null;
-  }
-}
-
-function saveSession(session) {
-  currentSession = session;
-  try {
-    const p = sessionFilePath();
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    const serialized = JSON.stringify(session);
-    const data = safeStorage.isEncryptionAvailable()
-      ? safeStorage.encryptString(serialized)
-      : Buffer.from(serialized, "utf8");
-    fs.writeFileSync(p, data);
-  } catch {
-    // Non-fatal: keep in memory for current run.
-  }
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send("cf:auth-changed", session?.user || null);
-  }
-}
-
-function clearSession() {
-  currentSession = null;
-  try {
-    const p = sessionFilePath();
-    if (fs.existsSync(p)) fs.unlinkSync(p);
-  } catch {
-    // Ignore cleanup errors.
-  }
-  clearSnapshot();
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send("cf:auth-changed", null);
-  }
-}
-
-function readSnapshot() {
-  try {
-    const p = snapshotFilePath();
-    if (!fs.existsSync(p)) return null;
-    const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+    if (!fs.existsSync(file)) return null;
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
     return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
     return null;
   }
 }
 
-function writeSnapshot(snapshot) {
+function writeJson(file, value) {
   try {
-    const p = snapshotFilePath();
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, JSON.stringify(snapshot), "utf8");
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send("cf:snapshot-updated", snapshot);
-    }
-  } catch {
-    // Ignore cache write errors.
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(value), "utf8");
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    console.warn("[store] write failed:", err && err.message);
   }
+}
+
+function readPrefs() {
+  return readJson(prefsFile()) || {};
+}
+
+function writePrefs(patch) {
+  writeJson(prefsFile(), { ...readPrefs(), ...patch });
+}
+
+// ─── Window helpers ────────────────────────────────────────────────────────
+
+function liveWindow() {
+  return mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+}
+
+function showMainWindow() {
+  const win = liveWindow() || createWindow();
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+  updateTrayMenu();
+  return win;
+}
+
+function toggleMainWindow() {
+  const win = liveWindow();
+  if (win && win.isVisible() && !win.isMinimized()) {
+    win.hide();
+    updateTrayMenu();
+  } else {
+    showMainWindow();
+  }
+}
+
+/** Load a platform URL in the main window (validated by the caller). */
+function openPlatformUrl(url) {
+  if (!policy.isPlatformUrl(url, WEB_ORIGIN)) return;
+  const win = showMainWindow();
+  void win.loadURL(url).catch(() => {});
+}
+
+function openPlatformPath(rawPath) {
+  const url = policy.platformUrlForPath(rawPath, WEB_ORIGIN);
+  if (url) openPlatformUrl(url);
+  else console.warn("[nav] refused path:", String(rawPath).slice(0, 200));
+}
+
+function openExternalSafe(url) {
+  if (policy.isSafeExternalUrl(url)) void shell.openExternal(url).catch(() => {});
+}
+
+function isOnOfflinePage(win) {
+  return Boolean(win && win.webContents.getURL().startsWith(OFFLINE_URL));
+}
+
+function showOfflinePage() {
+  const win = liveWindow();
+  if (!win || isOnOfflinePage(win)) return;
+  void win.loadURL(OFFLINE_URL).catch(() => {});
+}
+
+function reloadMain(ignoreCache) {
+  const win = liveWindow();
+  if (!win) return;
+  if (isOnOfflinePage(win)) {
+    void retryOnline();
+  } else if (ignoreCache) {
+    win.webContents.reloadIgnoringCache();
+  } else {
+    win.webContents.reload();
+  }
+}
+
+function goBack() {
+  const win = liveWindow();
+  if (win && win.webContents.navigationHistory.canGoBack()) win.webContents.navigationHistory.goBack();
+}
+
+function goForward() {
+  const win = liveWindow();
+  if (win && win.webContents.navigationHistory.canGoForward()) win.webContents.navigationHistory.goForward();
+}
+
+// ─── Online probe and offline page ─────────────────────────────────────────
+
+async function probeOnline() {
+  if (!net.isOnline()) return false;
+  try {
+    const res = await net.fetch(`${WEB_ORIGIN}/manifest.webmanifest`, {
+      method: "HEAD",
+      cache: "no-store",
+      credentials: "omit",
+      signal: AbortSignal.timeout(8000),
+    });
+    return res.status < 500;
+  } catch {
+    return false;
+  }
+}
+
+async function retryOnline() {
+  const ok = await probeOnline();
+  const win = liveWindow();
+  if (ok && win) {
+    const target = lastPlatformUrl && policy.isPlatformUrl(lastPlatformUrl, WEB_ORIGIN) ? lastPlatformUrl : `${WEB_ORIGIN}/`;
+    void win.loadURL(target).catch(() => {});
+  }
+  return ok;
+}
+
+// ─── Session cookie and offline snapshot ───────────────────────────────────
+
+async function readSessionToken() {
+  try {
+    const cookies = await session.defaultSession.cookies.get({ url: `${WEB_ORIGIN}/`, name: SESSION_COOKIE });
+    const value = cookies[0] && cookies[0].value;
+    return typeof value === "string" && value ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Hash of the user id so the snapshot file never holds the raw id. */
+function ownerIdFromToken(token) {
+  const payload = policy.decodeJwtPayload(token);
+  const userId = payload && typeof payload.userId === "string" ? payload.userId : null;
+  return userId ? crypto.createHash("sha256").update(userId).digest("hex").slice(0, 32) : null;
+}
+
+function readSnapshot() {
+  return readJson(snapshotFile());
+}
+
+function broadcastSnapshot(snapshot) {
+  const win = liveWindow();
+  if (win && isOnOfflinePage(win)) win.webContents.send("cf:snapshot-updated", snapshot);
 }
 
 function clearSnapshot() {
   try {
-    const p = snapshotFilePath();
-    if (fs.existsSync(p)) fs.unlinkSync(p);
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send("cf:snapshot-updated", null);
-    }
+    if (fs.existsSync(snapshotFile())) fs.unlinkSync(snapshotFile());
   } catch {
-    // Ignore cleanup errors.
+    // ignore
   }
+  broadcastSnapshot(null);
 }
 
-async function refreshSession() {
-  if (inFlightRefresh) return inFlightRefresh;
-  inFlightRefresh = (async () => {
-    const rt = currentSession?.refreshToken;
-    if (!rt) return null;
-    try {
-      const res = await fetch(`${API_BASE_URL}/api/mobile/auth/refresh`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ refreshToken: rt, deviceLabel: deviceLabel() }),
-        signal: AbortSignal.timeout(12_000),
-      });
-      if (res.status === 401 || res.status === 403) {
-        clearSession();
-        return null;
-      }
-      if (!res.ok) return null;
-      const data = await res.json().catch(() => ({}));
-      if (!data.success || !data.accessToken || !data.refreshToken || !data.user) return null;
-      const next = {
-        accessToken: data.accessToken,
-        refreshToken: data.refreshToken,
-        user: data.user,
-      };
-      saveSession(next);
-      return next;
-    } catch {
-      return null;
-    } finally {
-      inFlightRefresh = null;
-    }
-  })();
-  return inFlightRefresh;
-}
-
-function sanitizeApiPath(rawPath) {
-  if (typeof rawPath !== "string") return null;
-  const trimmed = rawPath.trim();
-  if (!trimmed.startsWith("/api/") || trimmed.startsWith("//") || trimmed.includes("..")) {
-    return null;
-  }
-  return trimmed;
-}
-
-async function apiRequest(rawPath, init = {}) {
-  const safePath = sanitizeApiPath(rawPath);
-  if (!safePath) return { ok: false, status: 400, data: { error: "Invalid API path." } };
-
-  const method = typeof init.method === "string" ? init.method.toUpperCase() : "GET";
-  const hasBody = init.body !== undefined && init.body !== null && method !== "GET" && method !== "HEAD";
-  const bodyStr = hasBody
-    ? typeof init.body === "string"
-      ? init.body
-      : JSON.stringify(init.body)
-    : undefined;
-
-  const doFetch = async (token) => {
-    const headers = {
-      accept: "application/json",
-      ...(hasBody ? { "content-type": "application/json" } : {}),
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
-    };
-    const res = await fetch(`${API_BASE_URL}${safePath}`, {
-      method,
-      headers,
-      body: bodyStr,
+async function syncSnapshot() {
+  const token = await readSessionToken();
+  if (!token) return;
+  const payload = policy.decodeJwtPayload(token);
+  if (!payload || (typeof payload.exp === "number" && payload.exp * 1000 <= Date.now())) return;
+  try {
+    // The platform middleware accepts the session JWT as a Bearer token on /api/*.
+    const res = await net.fetch(`${WEB_ORIGIN}/api/client-state`, {
+      headers: { accept: "application/json", authorization: `Bearer ${token}` },
+      credentials: "omit",
+      cache: "no-store",
       signal: AbortSignal.timeout(20_000),
     });
-    const text = await res.text().catch(() => "");
-    let data = null;
-    try {
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      data = { raw: text };
-    }
-    return { ok: res.ok, status: res.status, data };
-  };
-
-  try {
-    let result = await doFetch(currentSession?.accessToken || null);
-    if (result.status === 401 && currentSession?.refreshToken) {
-      const refreshed = await refreshSession();
-      if (refreshed?.accessToken) {
-        result = await doFetch(refreshed.accessToken);
-      }
-    }
-    return result;
-  } catch (err) {
-    return { ok: false, status: 0, offline: true, data: { error: err?.message || "Network unavailable." } };
-  }
-}
-
-async function syncOfflineSnapshot() {
-  if (!currentSession?.accessToken) return;
-  const res = await apiRequest("/api/client-state");
-  if (res.ok && res.data) {
-    const snap = sanitizeClientState(res.data);
-    if (snap) writeSnapshot(snap);
-  }
-}
-
-async function handleOAuthCallbackUrl(rawUrl) {
-  if (!rawUrl || !rawUrl.startsWith(`${DESKTOP_SCHEME}://`)) return;
-  try {
-    const parsed = new URL(rawUrl);
-    const errCode = parsed.searchParams.get("error");
-    if (errCode) {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send("cf:auth-error", errCode);
-        mainWindow.show();
-        mainWindow.focus();
-      }
-      return;
-    }
-    const code = parsed.searchParams.get("code");
-    if (!code) return;
-
-    const res = await fetch(`${API_BASE_URL}/api/mobile/auth/google/exchange`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ code, deviceLabel: deviceLabel() }),
-      signal: AbortSignal.timeout(15_000),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.success || !data.accessToken || !data.refreshToken || !data.user) {
-      mainWindow?.webContents.send("cf:auth-error", data.error || "Could not finish Google sign-in.");
-      return;
-    }
-    saveSession({
-      accessToken: data.accessToken,
-      refreshToken: data.refreshToken,
-      user: data.user,
-    });
-    void syncOfflineSnapshot();
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    if (!res.ok) return;
+    const body = await res.json().catch(() => null);
+    if (!body || body.success === false) return;
+    const snap = sanitizeClientState(body);
+    if (!snap) return;
+    snap.ownerId = ownerIdFromToken(token);
+    writeJson(snapshotFile(), snap);
+    broadcastSnapshot(snap);
   } catch {
-    mainWindow?.webContents.send("cf:auth-error", "Could not reach server to finish Google sign-in.");
+    // Offline or server error: keep the previous snapshot.
   }
 }
 
-function registerIpc() {
-  ipcMain.handle("cf:auth-get", () => currentSession?.user || null);
-
-  ipcMain.handle("cf:auth-send-otp", async (_e, email) => {
-    const clean = String(email || "").trim().toLowerCase();
-    const res = await fetch(`${API_BASE_URL}/api/auth/send-otp`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ email: clean }),
-      signal: AbortSignal.timeout(15_000),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.error) {
-      return { ok: false, error: data.error || data.message || "Could not send sign-in code." };
-    }
-    return { ok: true };
-  });
-
-  ipcMain.handle("cf:auth-verify-otp", async (_e, payload) => {
-    const email = String(payload?.email || "").trim().toLowerCase();
-    const otp = String(payload?.otp || "").trim();
-    const res = await fetch(`${API_BASE_URL}/api/mobile/auth/verify-otp`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ email, otp, deviceLabel: deviceLabel() }),
-      signal: AbortSignal.timeout(15_000),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.success || !data.accessToken || !data.refreshToken || !data.user) {
-      return { ok: false, error: data.error || "Invalid or expired code." };
-    }
-    saveSession({
-      accessToken: data.accessToken,
-      refreshToken: data.refreshToken,
-      user: data.user,
-    });
-    void syncOfflineSnapshot();
-    return { ok: true, user: data.user };
-  });
-
-  ipcMain.handle("cf:auth-google-start", async () => {
-    await shell.openExternal(`${API_BASE_URL}/api/auth/google?mode=desktop`);
-    return { ok: true };
-  });
-
-  ipcMain.handle("cf:auth-logout", async () => {
-    const rt = currentSession?.refreshToken;
-    if (rt) {
-      await fetch(`${API_BASE_URL}/api/mobile/auth/logout`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ refreshToken: rt }),
-      }).catch(() => {});
-    }
-    clearSession();
-    return { ok: true };
-  });
-
-  ipcMain.handle("cf:api", async (_e, rawPath, init) => apiRequest(rawPath, init));
-
-  ipcMain.handle("cf:get-snapshot", () => readSnapshot());
-  ipcMain.handle("cf:clear-snapshot", () => {
-    clearSnapshot();
-    return true;
-  });
-  ipcMain.handle("cf:refresh-snapshot", async () => {
-    await syncOfflineSnapshot();
-    return readSnapshot();
-  });
-
-  ipcMain.handle("cf:open-external", async (_e, rawUrl) => {
-    if (typeof rawUrl !== "string") return false;
-    if (/^(https:\/\/|http:\/\/localhost[:/]|tel:)/i.test(rawUrl)) {
-      await shell.openExternal(rawUrl);
-      return true;
-    }
-    return false;
-  });
-
-  ipcMain.handle("cf:theme-get", () => {
-    const prefs = readPrefs();
-    return prefs.theme === "light" || prefs.theme === "dark" ? prefs.theme : "system";
-  });
-
-  ipcMain.handle("cf:theme-set", (_e, theme) => {
-    const next = theme === "light" || theme === "dark" ? theme : "system";
-    writePrefs({ theme: next });
-    nativeTheme.themeSource = next;
-    return next;
-  });
-
-  ipcMain.handle("cf:system-dark", () => nativeTheme.shouldUseDarkColors);
-
-  ipcMain.handle("cf:check-updates", () => checkForUpdates(true));
+function scheduleSnapshotSoon() {
+  if (snapshotSoonTimer) clearTimeout(snapshotSoonTimer);
+  snapshotSoonTimer = setTimeout(() => void syncSnapshot(), 5000);
 }
 
-function createWindow() {
-  const prefs = readPrefs();
-  const isMac = process.platform === "darwin";
-  const initialBounds = prefs.bounds || { width: 1320, height: 860 };
+function watchSessionCookie() {
+  session.defaultSession.cookies.on("changed", (_event, cookie, cause, removed) => {
+    if (!cookie || cookie.name !== SESSION_COOKIE) return;
+    if (String(cookie.domain || "").replace(/^\./, "") !== WEB_HOST) return;
+    if (removed) {
+      // Sign-out (Max-Age=0 -> expired-overwrite) or an explicit delete: drop the saved data.
+      if (cause === "explicit" || cause === "expired-overwrite") clearSnapshot();
+      return;
+    }
+    // New or re-issued session. A different user must not see the previous user's snapshot.
+    const snap = readSnapshot();
+    const owner = ownerIdFromToken(cookie.value);
+    if (snap && snap.ownerId && owner && snap.ownerId !== owner) clearSnapshot();
+    scheduleSnapshotSoon();
+  });
+}
 
-  const win = new BrowserWindow({
-    width: initialBounds.width || 1320,
-    height: initialBounds.height || 860,
-    x: typeof initialBounds.x === "number" ? initialBounds.x : undefined,
-    y: typeof initialBounds.y === "number" ? initialBounds.y : undefined,
-    minWidth: 860,
-    minHeight: 600,
-    title: "CampusFleet",
-    icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? "#000000" : "#f8fafc",
-    titleBarStyle: isMac ? "hiddenInset" : "default",
-    trafficLightPosition: isMac ? { x: 16, y: 17 } : undefined,
-    autoHideMenuBar: true,
-    webPreferences: {
-      preload: path.join(__dirname, "preload.js"),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-    },
+// ─── Google sign-in through the system browser ─────────────────────────────
+
+function startGoogleSignIn() {
+  googleSignInStartedAt = Date.now();
+  // The web calls window.open and then falls back to a redirect; open the browser once.
+  if (Date.now() - lastGoogleOpenAt < 3000) return;
+  lastGoogleOpenAt = Date.now();
+  void shell.openExternal(`${WEB_ORIGIN}/api/auth/google?mode=desktop`).catch(() => {});
+  if (Notification.isSupported()) {
+    new Notification({
+      title: "Continue in your browser",
+      body: "Choose your Google account in the browser. CampusFleet signs you in when you're done.",
+      silent: true,
+    }).show();
+  }
+}
+
+async function finishGoogleSignIn(code) {
+  // Only accept a callback for a sign-in this app started, so a crafted link
+  // cannot sign this computer into someone else's account.
+  const started = googleSignInStartedAt;
+  googleSignInStartedAt = 0;
+  if (!started || Date.now() - started > GOOGLE_SIGNIN_WINDOW_MS) {
+    console.warn("[auth] ignored Google callback that this app did not start");
+    showMainWindow();
+    return;
+  }
+  const win = showMainWindow();
+  try {
+    const res = await net.fetch(`${WEB_ORIGIN}/api/mobile/auth/google/exchange`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ code, deviceLabel: deviceLabel() }),
+      credentials: "omit",
+      cache: "no-store",
+      signal: AbortSignal.timeout(15_000),
+    });
+    const data = await res.json().catch(() => ({}));
+    const token = data && typeof data.accessToken === "string" ? data.accessToken : "";
+    if (!res.ok || !data.success || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token)) {
+      showSignInError(typeof data.error === "string" ? data.error : "Could not finish Google sign-in.");
+      return;
+    }
+
+    // The exchange returns a session JWT signed exactly like the web cookie
+    // (same key, issuer and audience), so it becomes the window's session cookie.
+    const payload = policy.decodeJwtPayload(token);
+    const expiresIn = Number(data.expiresIn) > 0 ? Number(data.expiresIn) : 24 * 3600;
+    const exp = payload && typeof payload.exp === "number" ? payload.exp : Math.floor(Date.now() / 1000) + expiresIn;
+    await session.defaultSession.cookies.set({
+      url: `${WEB_ORIGIN}/`,
+      name: SESSION_COOKIE,
+      value: token,
+      path: "/",
+      secure: WEB_ORIGIN.startsWith("https:"),
+      httpOnly: true,
+      sameSite: "lax",
+      expirationDate: exp,
+    });
+    await session.defaultSession.cookies.flushStore();
+
+    // The exchange also mints a 30-day refresh token for phone apps. The window
+    // uses the web cookie like any browser, so revoke it instead of storing it.
+    if (typeof data.refreshToken === "string" && data.refreshToken) {
+      void net
+        .fetch(`${WEB_ORIGIN}/api/mobile/auth/logout`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ refreshToken: data.refreshToken }),
+          credentials: "omit",
+          signal: AbortSignal.timeout(10_000),
+        })
+        .catch(() => {});
+    }
+
+    // "/" is the login page; it sees the session and replaces itself with the role's home.
+    void win.loadURL(`${WEB_ORIGIN}/`).catch(() => {});
+  } catch {
+    showSignInError("Could not reach CampusFleet to finish Google sign-in. Check your connection and try again.");
+  }
+}
+
+function showSignInError(message) {
+  /** @type {Electron.MessageBoxOptions} */
+  const options = {
+    type: "error",
+    title: "Google sign-in",
+    message: "Google sign-in did not finish.",
+    detail: String(message).slice(0, 300),
+  };
+  const win = liveWindow();
+  void (win ? dialog.showMessageBox(win, options) : dialog.showMessageBox(options));
+}
+
+function deviceLabel() {
+  const plat = isMac ? "macOS" : isWindows ? "Windows" : "Linux";
+  return `${plat} Desktop (${process.arch})`;
+}
+
+// ─── Deep links ────────────────────────────────────────────────────────────
+
+function handleDeepLink(raw) {
+  if (!app.isReady()) {
+    if (pendingDeepLinks.length < 5) pendingDeepLinks.push(raw);
+    return;
+  }
+  if (!liveWindow()) createWindow();
+  const link = policy.parseDeepLink(raw);
+  if (!link) {
+    console.warn("[deeplink] ignored:", String(raw).slice(0, 200));
+    showMainWindow();
+    return;
+  }
+  if (link.kind === "auth") {
+    void finishGoogleSignIn(link.code);
+  } else if (link.kind === "auth-error") {
+    const wasPending = googleSignInStartedAt && Date.now() - googleSignInStartedAt < GOOGLE_SIGNIN_WINDOW_MS;
+    googleSignInStartedAt = 0;
+    if (wasPending) openPlatformUrl(`${WEB_ORIGIN}/login?error=${encodeURIComponent(String(link.error))}`);
+    else showMainWindow();
+  } else if (link.kind === "open") {
+    openPlatformPath(link.path);
+  }
+}
+
+function flushDeepLinks() {
+  while (pendingDeepLinks.length) handleDeepLink(pendingDeepLinks.shift());
+}
+
+// ─── Guards applied to every webContents ───────────────────────────────────
+
+function isGoogleOAuthUrl(url) {
+  if (!policy.isGoogleAccountsUrl(url)) return false;
+  try {
+    return /\/o\/oauth2\//.test(new URL(url).pathname) || new URL(url).pathname.startsWith("/signin");
+  } catch {
+    return false;
+  }
+}
+
+/** Shared rule for will-navigate / will-redirect on main frames. Returns true when blocked. */
+function blockNavigation(event, url) {
+  if (policy.isGoogleSignInStart(url, WEB_ORIGIN)) {
+    event.preventDefault();
+    startGoogleSignIn();
+    return true;
+  }
+  if (policy.isPlatformUrl(url, WEB_ORIGIN) || policy.isPlatformBlobUrl(url, WEB_ORIGIN)) return false;
+  event.preventDefault();
+  if (isGoogleOAuthUrl(url)) startGoogleSignIn();
+  else openExternalSafe(url);
+  return true;
+}
+
+function secureWebPreferences() {
+  return {
+    preload: path.join(__dirname, "preload.js"),
+    contextIsolation: true,
+    nodeIntegration: false,
+    nodeIntegrationInWorker: false,
+    nodeIntegrationInSubFrames: false,
+    sandbox: true,
+    webSecurity: true,
+    allowRunningInsecureContent: false,
+    webviewTag: false,
+    navigateOnDragDrop: false,
+    safeDialogs: true,
+    spellcheck: true,
+    additionalArguments: [`--cf-web-origin=${WEB_ORIGIN}`, `--cf-version=${app.getVersion()}`],
+  };
+}
+
+function attachGuards(contents) {
+  contents.on("will-attach-webview", (event) => event.preventDefault());
+
+  contents.on("will-navigate", (event, url) => {
+    blockNavigation(event, event.url || url);
   });
 
-  const persistBounds = () => {
-    if (win.isDestroyed() || win.isMinimized() || win.isFullScreen()) return;
-    writePrefs({ bounds: win.getBounds() });
-  };
-  win.on("resize", persistBounds);
-  win.on("move", persistBounds);
+  contents.on("will-redirect", (event, url, _inPlace, isMainFrame) => {
+    const mainFrame = typeof event.isMainFrame === "boolean" ? event.isMainFrame : isMainFrame;
+    if (mainFrame) blockNavigation(event, event.url || url);
+  });
 
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^(https:\/\/|tel:)/i.test(url)) void shell.openExternal(url);
+  contents.setWindowOpenHandler(({ url }) => {
+    if (policy.isGoogleSignInStart(url, WEB_ORIGIN)) {
+      startGoogleSignIn();
+      return { action: "deny" };
+    }
+    // Same-origin pop-ups (target=_blank pages, exported files) need the session cookie,
+    // so they open as child windows with the same locked-down settings.
+    if (policy.isPlatformUrl(url, WEB_ORIGIN) || policy.isPlatformBlobUrl(url, WEB_ORIGIN)) {
+      return {
+        action: "allow",
+        overrideBrowserWindowOptions: {
+          width: 1100,
+          height: 800,
+          autoHideMenuBar: true,
+          icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+          webPreferences: secureWebPreferences(),
+        },
+      };
+    }
+    if (isGoogleOAuthUrl(url)) startGoogleSignIn();
+    else openExternalSafe(url);
     return { action: "deny" };
   });
 
-  if (fs.existsSync(RENDERER_HTML)) {
-    void win.loadFile(RENDERER_HTML);
-  } else {
-    void win.loadFile(OFFLINE_HTML);
-  }
+  contents.on("context-menu", (_event, params) => showContextMenu(contents, params));
+}
 
-  nativeTheme.on("updated", () => {
-    if (!win.isDestroyed()) {
-      win.webContents.send("cf:system-theme-changed", nativeTheme.shouldUseDarkColors);
+function showContextMenu(contents, params) {
+  /** @type {Electron.MenuItemConstructorOptions[]} */
+  const items = [];
+  if (Array.isArray(params.dictionarySuggestions) && params.misspelledWord) {
+    for (const word of params.dictionarySuggestions.slice(0, 5)) {
+      items.push({ label: word, click: () => contents.replaceMisspelling(word) });
     }
+    if (items.length) items.push({ type: "separator" });
+  }
+  if (params.linkURL && policy.isSafeExternalUrl(params.linkURL)) {
+    items.push({ label: "Open link in browser", click: () => openExternalSafe(params.linkURL) });
+    items.push({ label: "Copy link address", click: () => clipboard.writeText(params.linkURL) });
+    items.push({ type: "separator" });
+  }
+  const f = params.editFlags || {};
+  if (params.isEditable) {
+    items.push({ role: "undo", enabled: f.canUndo }, { role: "redo", enabled: f.canRedo }, { type: "separator" });
+    items.push({ role: "cut", enabled: f.canCut });
+  }
+  if (params.isEditable || params.selectionText) items.push({ role: "copy", enabled: f.canCopy });
+  if (params.isEditable) items.push({ role: "paste", enabled: f.canPaste });
+  items.push({ role: "selectAll" });
+  if (!app.isPackaged) {
+    items.push({ type: "separator" }, { label: "Inspect element", click: () => contents.inspectElement(params.x, params.y) });
+  }
+  Menu.buildFromTemplate(items).popup();
+}
+
+function configureSession() {
+  const ses = session.defaultSession;
+
+  ses.setPermissionRequestHandler((_wc, permission, callback, details) => {
+    const decision = decidePermissionRequest(permission, details || {}, WEB_ORIGIN);
+    if (decision === "allow") return callback(true);
+    if (decision === "camera") {
+      if (isMac && systemPreferences.getMediaAccessStatus("camera") !== "granted") {
+        systemPreferences
+          .askForMediaAccess("camera")
+          .then((granted) => callback(Boolean(granted)))
+          .catch(() => callback(false));
+        return;
+      }
+      return callback(true);
+    }
+    return callback(false);
   });
 
+  ses.setPermissionCheckHandler((_wc, permission, requestingOrigin, details) =>
+    decidePermissionCheck(permission, requestingOrigin, details || {}, WEB_ORIGIN)
+  );
+
+  // No USB / HID / serial / Bluetooth device access.
+  ses.setDevicePermissionHandler(() => false);
+
+  // Backstop: Google's account pages never load in any frame of the app.
+  ses.webRequest.onBeforeRequest(
+    { urls: ["*://accounts.google.com/*", "*://*.accounts.google.com/*"] },
+    (_details, callback) => callback({ cancel: true })
+  );
+}
+
+// ─── Local pages (cf-shell://local/...) ────────────────────────────────────
+
+function registerLocalProtocol() {
+  protocol.handle(LOCAL_SCHEME, async (request) => {
+    let url;
+    try {
+      url = new URL(request.url);
+    } catch {
+      return new Response("Bad request", { status: 400 });
+    }
+    const entry = url.host === LOCAL_HOST ? LOCAL_FILES[url.pathname] : null;
+    if (!entry || request.method !== "GET") return new Response("Not found", { status: 404 });
+    try {
+      const body = await fs.promises.readFile(path.join(__dirname, entry.file));
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "content-type": entry.type,
+          "content-security-policy": LOCAL_CSP,
+          "x-content-type-options": "nosniff",
+          "cache-control": "no-store",
+        },
+      });
+    } catch {
+      return new Response("Not found", { status: 404 });
+    }
+  });
+}
+
+// ─── IPC (offline page and the platform bridge) ────────────────────────────
+
+function senderUrl(event) {
+  const frame = event.senderFrame;
+  return frame && typeof frame.url === "string" ? frame.url : "";
+}
+
+function fromOfflinePage(event) {
+  const win = liveWindow();
+  const frame = event.senderFrame;
+  return Boolean(win && event.sender === win.webContents && frame && !frame.parent && senderUrl(event).startsWith(OFFLINE_URL));
+}
+
+function fromPlatformPage(event) {
+  const frame = event.senderFrame;
+  return Boolean(frame && !frame.parent && policy.isPlatformUrl(senderUrl(event), WEB_ORIGIN));
+}
+
+function registerIpc() {
+  ipcMain.handle("cf:get-snapshot", (event) => (fromOfflinePage(event) ? readSnapshot() : null));
+  ipcMain.handle("cf:clear-snapshot", (event) => {
+    if (!fromOfflinePage(event)) return false;
+    clearSnapshot();
+    return true;
+  });
+  ipcMain.handle("cf:retry-online", async (event) => (fromOfflinePage(event) ? retryOnline() : false));
+
+  // Clicking a web notification brings the window forward (see preload.js).
+  let lastFocus = 0;
+  ipcMain.on("cf:focus-window", (event) => {
+    if (!fromPlatformPage(event)) return;
+    if (Date.now() - lastFocus < 1000) return;
+    lastFocus = Date.now();
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win && !win.isDestroyed()) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+      updateTrayMenu();
+    }
+  });
+}
+
+// ─── Main window ───────────────────────────────────────────────────────────
+
+function createWindow() {
+  const prefs = readPrefs();
+  const bounds = restoreBounds(prefs.window, screen.getAllDisplays().map((d) => d.workArea));
+
+  const win = new BrowserWindow({
+    ...bounds,
+    minWidth: MIN_SIZE.width,
+    minHeight: MIN_SIZE.height,
+    show: false,
+    title: "CampusFleet",
+    icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#000000" : "#ffffff",
+    autoHideMenuBar: true,
+    webPreferences: {
+      ...secureWebPreferences(),
+      // Keep chat polling and notifications timely while hidden in the tray.
+      backgroundThrottling: false,
+    },
+  });
+  mainWindow = win;
+
+  if (prefs.window && prefs.window.maximized) win.maximize();
+  win.once("ready-to-show", () => win.show());
+  // A failed first load may never paint; show the window anyway.
+  setTimeout(() => {
+    if (!win.isDestroyed() && !win.isVisible() && !quitting) win.show();
+  }, 5000);
+
+  let saveTimer = null;
+  const saveState = () => {
+    if (win.isDestroyed() || win.isMinimized() || win.isFullScreen()) return;
+    const state = serializeState(win.getNormalBounds(), win.isMaximized());
+    if (state) writePrefs({ window: state });
+  };
+  const saveSoon = () => {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveState, 500);
+  };
+  win.on("resize", saveSoon);
+  win.on("move", saveSoon);
+  win.on("maximize", saveSoon);
+  win.on("unmaximize", saveSoon);
+
+  win.on("close", (event) => {
+    saveState();
+    // macOS: closing hides (Dock reopens). Windows: hide to the tray. Linux: quit,
+    // because many desktops do not show tray icons and the app would be unreachable.
+    if (!quitting && (isMac || (isWindows && tray))) {
+      event.preventDefault();
+      win.hide();
+      updateTrayMenu();
+      if (isWindows && !readPrefs().trayHintShown && Notification.isSupported()) {
+        writePrefs({ trayHintShown: true });
+        new Notification({ title: "CampusFleet is still running", body: "Open it again from the tray icon. Use Quit in the tray menu to close it." }).show();
+      }
+    }
+  });
   win.on("closed", () => {
     if (mainWindow === win) mainWindow = null;
   });
+  win.on("show", updateTrayMenu);
+  win.on("hide", updateTrayMenu);
 
-  mainWindow = win;
+  const wc = win.webContents;
+  wc.on("did-navigate", (_e, url) => {
+    if (policy.isPlatformUrl(url, WEB_ORIGIN)) lastPlatformUrl = url;
+  });
+  wc.on("did-navigate-in-page", (_e, url, isMainFrame) => {
+    if (isMainFrame && policy.isPlatformUrl(url, WEB_ORIGIN)) lastPlatformUrl = url;
+  });
+  wc.on("did-fail-load", (_e, code, _desc, validatedURL, isMainFrame) => {
+    if (!isMainFrame || !OFFLINE_ERRORS.has(code)) return;
+    if (!policy.isPlatformUrl(validatedURL, WEB_ORIGIN)) return;
+    lastPlatformUrl = validatedURL;
+    showOfflinePage();
+  });
+
+  void win.loadURL(`${WEB_ORIGIN}/`).catch(() => {});
   return win;
 }
 
+// ─── Menu and tray ─────────────────────────────────────────────────────────
+
+const portalHome = () => openPlatformUrl(`${WEB_ORIGIN}/`);
+const openChat = () => openPlatformUrl(`${WEB_ORIGIN}/chat`);
+
 function buildMenu() {
-  const sendNav = (view) => mainWindow?.webContents.send("cf:navigate", view);
+  /** @type {Electron.MenuItemConstructorOptions[]} */
+  const macAppMenu = isMac
+    ? [
+        {
+          label: app.name,
+          submenu: [
+            { role: "about" },
+            { label: "Check for Updates…", click: () => checkForUpdates(true) },
+            { type: "separator" },
+            { role: "services" },
+            { type: "separator" },
+            { role: "hide" },
+            { role: "hideOthers" },
+            { role: "unhide" },
+            { type: "separator" },
+            { role: "quit" },
+          ],
+        },
+      ]
+    : [];
+  /** @type {Electron.MenuItemConstructorOptions[]} */
+  const fileItems = isMac
+    ? [{ role: "close" }]
+    : [{ label: "Check for Updates…", click: () => checkForUpdates(true) }, { type: "separator" }, { role: "quit" }];
+  /** @type {Electron.MenuItemConstructorOptions[]} */
+  const devItems = app.isPackaged ? [] : [{ type: "separator" }, { role: "toggleDevTools" }];
+  /** @type {Electron.MenuItemConstructorOptions[]} */
+  const helpUpdateItems = isMac ? [] : [{ label: "Check for Updates…", click: () => checkForUpdates(true) }];
+
+  /** @type {Electron.MenuItemConstructorOptions[]} */
   const template = [
-    ...(process.platform === "darwin" ? [{ role: "appMenu" }] : []),
+    ...macAppMenu,
+    { label: "File", submenu: fileItems },
+    { role: "editMenu" },
     {
-      label: "CampusFleet",
+      label: "View",
       submenu: [
-        { label: "Home", accelerator: "CmdOrCtrl+1", click: () => sendNav("home") },
-        { label: "Command Palette", accelerator: "CmdOrCtrl+K", click: () => mainWindow?.webContents.send("cf:command-palette") },
-        { label: "Reload Data", accelerator: "CmdOrCtrl+R", click: () => mainWindow?.webContents.send("cf:refresh") },
-        { label: "Offline Snapshot", click: () => mainWindow?.loadFile(OFFLINE_HTML) },
-        { label: "Check for Updates", click: () => checkForUpdates(true) },
+        { label: "Reload", accelerator: "CmdOrCtrl+R", click: () => reloadMain(false) },
+        { label: "Force Reload", accelerator: "Shift+CmdOrCtrl+R", click: () => reloadMain(true) },
         { type: "separator" },
-        { role: "quit" },
+        { role: "resetZoom" },
+        { role: "zoomIn" },
+        { role: "zoomIn", accelerator: "CmdOrCtrl+=", visible: false, acceleratorWorksWhenHidden: true },
+        { role: "zoomOut" },
+        { type: "separator" },
+        { role: "togglefullscreen" },
+        ...devItems,
       ],
     },
-    { role: "editMenu" },
-    { role: "viewMenu" },
+    {
+      label: "Go",
+      submenu: [
+        { label: "Back", accelerator: isMac ? "Cmd+[" : "Alt+Left", click: goBack },
+        { label: "Forward", accelerator: isMac ? "Cmd+]" : "Alt+Right", click: goForward },
+        { type: "separator" },
+        { label: "Portal Home", accelerator: "CmdOrCtrl+Shift+H", click: portalHome },
+        { label: "Chat", accelerator: "CmdOrCtrl+Shift+C", click: openChat },
+      ],
+    },
     { role: "windowMenu" },
+    {
+      role: "help",
+      submenu: [
+        {
+          label: "Open This Page in Browser",
+          click: () => {
+            const win = liveWindow();
+            const url = win && win.webContents.getURL();
+            openExternalSafe(policy.isPlatformUrl(url, WEB_ORIGIN) ? url : `${WEB_ORIGIN}/`);
+          },
+        },
+        ...helpUpdateItems,
+      ],
+    },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+function updateTrayMenu() {
+  if (!tray) return;
+  const win = liveWindow();
+  const visible = Boolean(win && win.isVisible() && !win.isMinimized());
+  /** @type {Electron.MenuItemConstructorOptions[]} */
+  const items = [
+      { label: visible ? "Hide CampusFleet" : "Show CampusFleet", click: toggleMainWindow },
+      { type: "separator" },
+      { label: "Portal Home", click: portalHome },
+      { label: "Chat", click: openChat },
+      { type: "separator" },
+      { label: "Check for Updates…", click: () => checkForUpdates(true) },
+      { label: "Quit CampusFleet", click: () => app.quit() },
+  ];
+  tray.setContextMenu(Menu.buildFromTemplate(items));
+}
+
 function createTray() {
   try {
-    const img = fs.existsSync(ICON_PATH)
-      ? nativeImage.createFromPath(ICON_PATH).resize({ width: 18, height: 18 })
-      : nativeImage.createEmpty();
-    tray = new Tray(img);
+    if (!fs.existsSync(ICON_PATH)) return;
+    const size = isMac ? 18 : 16;
+    tray = new Tray(nativeImage.createFromPath(ICON_PATH).resize({ width: size, height: size }));
     tray.setToolTip("CampusFleet");
-    tray.setContextMenu(
-      Menu.buildFromTemplate([
-        {
-          label: "Open CampusFleet",
-          click: () => {
-            if (!mainWindow) createWindow();
-            mainWindow.show();
-            mainWindow.focus();
-          },
-        },
-        { label: "Refresh cache", click: () => void syncOfflineSnapshot() },
-        { label: "Check for updates", click: () => checkForUpdates(true) },
-        { type: "separator" },
-        { role: "quit" },
-      ])
-    );
-    tray.on("click", () => {
-      if (!mainWindow) createWindow();
-      mainWindow.show();
-      mainWindow.focus();
-    });
+    // macOS shows the menu on click; Windows/Linux toggle the window on click.
+    if (!isMac) tray.on("click", toggleMainWindow);
+    updateTrayMenu();
   } catch {
     tray = null;
   }
 }
 
-function checkForUpdates(manual = false) {
-  if (!app.isPackaged) {
-    if (manual) {
-      void dialog.showMessageBox({
-        type: "info",
-        title: "Updates",
-        message: "Update checks run in packaged releases only.",
-      });
-    }
-    return { ok: false, message: "Development build" };
-  }
+// ─── Auto-update (electron-updater, GitHub releases) ───────────────────────
+
+function setupUpdater() {
+  if (!app.isPackaged) return;
   autoUpdater.autoDownload = true;
-  autoUpdater.checkForUpdatesAndNotify().catch((err) => {
-    if (manual) {
-      void dialog.showMessageBox({
-        type: "error",
-        title: "Update check failed",
-        message: String(err?.message || err),
-      });
-    }
+  autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.on("update-not-available", () => {
+    if (!manualUpdateCheck) return;
+    manualUpdateCheck = false;
+    void dialog.showMessageBox({ type: "info", title: "Updates", message: `CampusFleet ${app.getVersion()} is up to date.` });
   });
-  return { ok: true };
-}
-
-// Register deep-link handler for Google OAuth (campusfleet-desktop://auth/callback)
-if (process.defaultApp && process.argv.length >= 2) {
-  app.setAsDefaultProtocolClient(DESKTOP_SCHEME, process.execPath, [path.resolve(process.argv[1])]);
-} else {
-  app.setAsDefaultProtocolClient(DESKTOP_SCHEME);
-}
-
-app.on("open-url", (event, url) => {
-  event.preventDefault();
-  void handleOAuthCallbackUrl(url);
-});
-
-if (!app.requestSingleInstanceLock()) {
-  app.quit();
-} else {
-  app.on("second-instance", (_event, argv) => {
-    const deepLink = argv.find((arg) => typeof arg === "string" && arg.startsWith(`${DESKTOP_SCHEME}://`));
-    if (deepLink) void handleOAuthCallbackUrl(deepLink);
-    if (!mainWindow) createWindow();
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
+  autoUpdater.on("update-available", () => {
+    if (!manualUpdateCheck) return;
+    manualUpdateCheck = false;
+    void dialog.showMessageBox({ type: "info", title: "Updates", message: "An update is downloading. You'll be asked to restart when it's ready." });
   });
-
-  app.whenReady().then(() => {
-    const prefs = readPrefs();
-    if (prefs.theme === "light" || prefs.theme === "dark") {
-      nativeTheme.themeSource = prefs.theme;
-    }
-    loadSession();
-    registerIpc();
-    buildMenu();
-    createTray();
-    createWindow();
-
-    if (currentSession) void syncOfflineSnapshot();
-    if (syncTimer) clearInterval(syncTimer);
-    syncTimer = setInterval(() => void syncOfflineSnapshot(), SNAPSHOT_INTERVAL_MS);
-
-    const startupLink = process.argv.find((arg) => typeof arg === "string" && arg.startsWith(`${DESKTOP_SCHEME}://`));
-    if (startupLink) void handleOAuthCallbackUrl(startupLink);
-
-    checkForUpdates(false);
-
-    app.on("activate", () => {
-      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  autoUpdater.on("error", (err) => {
+    console.warn("[updater]", err && err.message);
+    if (!manualUpdateCheck) return;
+    manualUpdateCheck = false;
+    void dialog.showMessageBox({ type: "error", title: "Update check failed", message: String((err && err.message) || err).slice(0, 300) });
+  });
+  autoUpdater.on("update-downloaded", async (info) => {
+    const { response } = await dialog.showMessageBox({
+      type: "info",
+      buttons: ["Restart now", "Later"],
+      defaultId: 0,
+      cancelId: 1,
+      title: "Update ready",
+      message: `CampusFleet ${info && info.version ? info.version : ""} is ready to install.`,
+      detail: "Restart now, or it installs the next time you quit.",
     });
+    if (response === 0) {
+      quitting = true;
+      autoUpdater.quitAndInstall();
+    }
   });
+  checkForUpdates(false);
+  updateTimer = setInterval(() => checkForUpdates(false), UPDATE_INTERVAL_MS);
+}
 
-  app.on("before-quit", () => {
-    if (syncTimer) clearInterval(syncTimer);
+function checkForUpdates(manual) {
+  if (!app.isPackaged) {
+    if (manual) void dialog.showMessageBox({ type: "info", title: "Updates", message: "Update checks run in installed releases only." });
+    return;
+  }
+  manualUpdateCheck = Boolean(manual);
+  autoUpdater.checkForUpdates().catch(() => {
+    // Reported through the "error" event.
   });
+}
 
-  app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") app.quit();
-  });
+// ─── App lifecycle ─────────────────────────────────────────────────────────
+
+if (WEB_ORIGIN) {
+  if (!app.requestSingleInstanceLock()) {
+    app.quit();
+  } else {
+    app.enableSandbox();
+    protocol.registerSchemesAsPrivileged([
+      { scheme: LOCAL_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: false, corsEnabled: false } },
+    ]);
+
+    if (process.defaultApp && process.argv.length >= 2) {
+      app.setAsDefaultProtocolClient(DESKTOP_SCHEME, process.execPath, [path.resolve(process.argv[1])]);
+    } else {
+      app.setAsDefaultProtocolClient(DESKTOP_SCHEME);
+    }
+
+    // macOS delivers links here, possibly before "ready".
+    app.on("open-url", (event, url) => {
+      event.preventDefault();
+      handleDeepLink(url);
+    });
+
+    // Windows/Linux deliver links as argv of a second launch.
+    app.on("second-instance", (_event, argv) => {
+      const link = policy.findDeepLinkArg(argv);
+      if (link) handleDeepLink(link);
+      else showMainWindow();
+    });
+
+    app.on("web-contents-created", (_event, contents) => attachGuards(contents));
+
+    app.whenReady().then(() => {
+      configureSession();
+      registerLocalProtocol();
+      registerIpc();
+      watchSessionCookie();
+      buildMenu();
+      createTray();
+      createWindow();
+
+      const startupLink = policy.findDeepLinkArg(process.argv);
+      if (startupLink) pendingDeepLinks.push(startupLink);
+      flushDeepLinks();
+
+      void syncSnapshot();
+      snapshotTimer = setInterval(() => void syncSnapshot(), SNAPSHOT_INTERVAL_MS);
+      setupUpdater();
+
+      app.on("activate", () => showMainWindow());
+    });
+
+    app.on("before-quit", () => {
+      quitting = true;
+      if (snapshotTimer) clearInterval(snapshotTimer);
+      if (snapshotSoonTimer) clearTimeout(snapshotSoonTimer);
+      if (updateTimer) clearInterval(updateTimer);
+    });
+
+    app.on("window-all-closed", () => {
+      if (!isMac) app.quit();
+    });
+  }
 }
