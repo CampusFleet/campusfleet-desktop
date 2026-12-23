@@ -9,29 +9,18 @@
     "test": "node --test test/*.test.js",
     "typecheck": "tsc --noEmit",
     "check": "node --check main.js && node --check preload.js && node --check offline.js && node --check lib/url-policy.js && node --check lib/permissions.js && node --check lib/window-state.js && node --check lib/snapshot.js && npm test && npm run typecheck",
-    "dev:renderer": "vite",
-    "build:renderer": "vite build",
     "build:win": "electron-builder --win",
     "build:mac": "electron-builder --mac",
     "build:linux": "electron-builder --linux"
   },
   "dependencies": {
-    "electron-updater": "^6.8.9",
-    "lucide-react": "^1.95.0",
-    "maplibre-gl": "^6.23.1",
-    "qrcode.react": "^4.2.0",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "electron-updater": "^6.8.9"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "@types/react": "^19.3.4",
-    "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.4.0",
     "electron": "^35.0.0",
     "electron-builder": "^26.0.12",
-    "typescript": "^7.1.2",
-    "vite": "^8.4.5"
+    "typescript": "^7.1.2"
   },
   "build": {
     "appId": "app.campusfleet.desktop",

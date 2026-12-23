@@ -687,6 +687,7 @@ function createWindow() {
     if (!win.isDestroyed() && !win.isVisible() && !quitting) win.show();
   }, 5000);
 
+  /** @type {NodeJS.Timeout | null} */
   let saveTimer = null;
   const saveState = () => {
     if (win.isDestroyed() || win.isMinimized() || win.isFullScreen()) return;
