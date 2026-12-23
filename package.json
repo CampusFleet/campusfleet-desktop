@@ -43,6 +43,9 @@
       "offline.html",
       "offline.js",
       "assets/icon.png",
+      "assets/trayTemplate@2x.png",
+      "assets/trayTemplate.png",
+      "assets/tray.png",
       "package.json"
     ],
     "electronFuses": {

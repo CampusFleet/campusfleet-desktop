@@ -92,3 +92,7 @@ The app works with the platform as it is. These would make it cleaner:
 - Geolocation on Windows and Linux uses Chromium's network location service, which Electron ships without an API key. Location sharing may fail there ("position unavailable"). On macOS it uses Core Location.
 - Linux deep links (Google sign-in callback, `open?path=`) need the AppImage to be integrated with the desktop (for example with AppImageLauncher) so the `x-scheme-handler/campusfleet-desktop` entry exists. Without it, use email sign-in.
 - If the app is quit while the browser is finishing Google sign-in, the callback that launches the app again is ignored on purpose (no sign-in was started by that run). Start Google sign-in again from the app.
+
+## Icons
+
+`assets/icon.png` (app icon; electron-builder makes .icns/.ico), `assets/trayTemplate.png` (+@2x, macOS menu bar) and `assets/tray.png` (Windows/Linux tray) come from the CampusFleet mark (map pin + bus front, same as the phone apps). Regenerate with `npm i --no-save @resvg/resvg-js@2 && node scripts/gen-icons.mjs`.

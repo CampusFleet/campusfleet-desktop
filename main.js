@@ -846,7 +846,13 @@ function createTray() {
   try {
     if (!fs.existsSync(ICON_PATH)) return;
     const size = isMac ? 18 : 16;
-    tray = new Tray(nativeImage.createFromPath(ICON_PATH).resize({ width: size, height: size }));
+    // macOS: black template image (the menu bar tints it; @2x is picked up automatically). Others: colour mark.
+    const trayFile = path.join(__dirname, "assets", isMac ? "trayTemplate.png" : "tray.png");
+    const trayImage = fs.existsSync(trayFile)
+      ? nativeImage.createFromPath(trayFile)
+      : nativeImage.createFromPath(ICON_PATH).resize({ width: size, height: size });
+    if (isMac && fs.existsSync(trayFile)) trayImage.setTemplateImage(true);
+    tray = new Tray(isMac ? trayImage : trayImage.resize({ width: size, height: size }));
     tray.setToolTip("CampusFleet");
     // macOS shows the menu on click; Windows/Linux toggle the window on click.
     if (!isMac) tray.on("click", toggleMainWindow);
