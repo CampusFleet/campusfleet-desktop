@@ -93,7 +93,8 @@
       "extendInfo": {
         "NSCameraUsageDescription": "CampusFleet uses the camera for face check-in and the bus gate camera.",
         "NSLocationWhenInUseUsageDescription": "CampusFleet uses your location when you share it in chat or set your home stop.",
-        "NSLocationUsageDescription": "CampusFleet uses your location when you share it in chat or set your home stop."
+        "NSLocationUsageDescription": "CampusFleet uses your location when you share it in chat or set your home stop.",
+        "NSBluetoothAlwaysUsageDescription": "CampusFleet lists USB and Bluetooth serial ports when you set up a bus door display. It only connects to the board you choose."
       }
     },
     "dmg": {
