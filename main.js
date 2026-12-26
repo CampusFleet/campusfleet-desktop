@@ -32,7 +32,8 @@ const {
 const { autoUpdater } = require("electron-updater");
 const { sanitizeClientState } = require("./lib/snapshot");
 const policy = require("./lib/url-policy");
-const { decidePermissionRequest, decidePermissionCheck } = require("./lib/permissions");
+const { decidePermissionRequest, decidePermissionCheck, decideDevicePermission } = require("./lib/permissions");
+const { isSerialPageUrl, isAllowedSerialDevice, serialDeviceKey, portLabel } = require("./lib/serial-policy");
 const { restoreBounds, serializeState, MIN_SIZE } = require("./lib/window-state");
 
 // ─── Configuration ─────────────────────────────────────────────────────────
@@ -92,6 +93,9 @@ let googleSignInStartedAt = 0;
 let lastGoogleOpenAt = 0;
 /** @type {string[]} */
 const pendingDeepLinks = [];
+// Serial ports the user clicked in the picker this run (serialDeviceKey values).
+/** @type {Set<string>} */
+const grantedSerialKeys = new Set();
 
 // ─── Small file stores in userData ─────────────────────────────────────────
 
@@ -552,6 +556,60 @@ function showContextMenu(contents, params) {
   Menu.buildFromTemplate(items).popup();
 }
 
+// ─── Web Serial picker (door display setup, see lib/serial-policy.js) ─────
+
+function isOnSerialPage(contents) {
+  return Boolean(contents && !contents.isDestroyed() && isSerialPageUrl(contents.getURL(), WEB_ORIGIN));
+}
+
+/**
+ * Native picker for navigator.serial.requestPort(). Resolves to the portId the user
+ * clicked, or "" (cancel). Only ESP32 USB-serial chips are listed, and there is no
+ * default port: Enter and Esc both cancel.
+ * @param {Electron.SerialPort[]} portList
+ * @param {Electron.WebContents} contents
+ */
+async function pickSerialPort(portList, contents) {
+  if (!isOnSerialPage(contents)) return "";
+  const ports = (Array.isArray(portList) ? portList : []).filter(
+    (port) => port && typeof port.portId === "string" && port.portId !== "" && isAllowedSerialDevice(port)
+  );
+  const owner = BrowserWindow.fromWebContents(contents);
+  const parent = owner && !owner.isDestroyed() ? owner : null;
+  /** @param {Electron.MessageBoxOptions} options */
+  const show = (options) => (parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options));
+
+  if (ports.length === 0) {
+    await show({
+      type: "info",
+      title: "Door display setup",
+      message: "No ESP32 board found",
+      detail: "Connect the board with a USB data cable and try again. Charge-only cables do not work.",
+      buttons: ["OK"],
+    });
+    return "";
+  }
+
+  const cancelId = ports.length;
+  const { response } = await show({
+    type: "question",
+    title: "Door display setup",
+    message: "Choose the ESP32 board",
+    detail: "Click the board this page may use. Only ESP32 USB-serial chips are listed.",
+    // "&&" shows a literal "&" on every platform once access keys are normalized.
+    buttons: [...ports.map((port) => portLabel(port).replace(/&/g, "&&")), "Cancel"],
+    normalizeAccessKeys: true,
+    defaultId: cancelId,
+    cancelId,
+  });
+  const port = response >= 0 && response < cancelId ? ports[response] : null;
+  // The page may have navigated away while the picker was open.
+  if (!port || !isOnSerialPage(contents)) return "";
+  const key = serialDeviceKey(port);
+  if (key) grantedSerialKeys.add(key);
+  return port.portId;
+}
+
 function configureSession() {
   const ses = session.defaultSession;
 
@@ -571,12 +629,30 @@ function configureSession() {
     return callback(false);
   });
 
-  ses.setPermissionCheckHandler((_wc, permission, requestingOrigin, details) =>
-    decidePermissionCheck(permission, requestingOrigin, details || {}, WEB_ORIGIN)
+  ses.setPermissionCheckHandler((wc, permission, requestingOrigin, details) =>
+    decidePermissionCheck(permission, requestingOrigin, details || {}, WEB_ORIGIN, wc && !wc.isDestroyed() ? wc.getURL() : "")
   );
 
-  // No USB / HID / serial / Bluetooth device access.
-  ses.setDevicePermissionHandler(() => false);
+  // Device access: only ESP32 USB-serial ports the user clicked in the picker below, for the
+  // platform origin. No WebUSB or WebHID device is ever allowed. Web Bluetooth stays off
+  // because there is no select-bluetooth-device handler (Electron then cancels every request).
+  ses.setDevicePermissionHandler((details) => decideDevicePermission(details, WEB_ORIGIN, grantedSerialKeys));
+
+  // navigator.serial.requestPort() on the door display page. Electron would otherwise cancel
+  // the request; we show a native picker and never choose a port without the user's click.
+  ses.on("select-serial-port", (event, portList, webContents, callback) => {
+    event.preventDefault();
+    pickSerialPort(portList, webContents).then(
+      (portId) => callback(portId),
+      () => callback("")
+    );
+  });
+
+  // port.forget() from the page: drop the grant so the device check refuses the port again.
+  ses.on("serial-port-revoked", (_event, details) => {
+    const key = serialDeviceKey(details && details.port);
+    if (key) grantedSerialKeys.delete(key);
+  });
 
   // Backstop: Google's account pages never load in any frame of the app.
   ses.webRequest.onBeforeRequest(

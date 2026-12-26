@@ -8,7 +8,7 @@
     "start": "electron .",
     "test": "node --test test/*.test.js",
     "typecheck": "tsc --noEmit",
-    "check": "node --check main.js && node --check preload.js && node --check offline.js && node --check lib/url-policy.js && node --check lib/permissions.js && node --check lib/window-state.js && node --check lib/snapshot.js && npm test && npm run typecheck",
+    "check": "node --check main.js && node --check preload.js && node --check offline.js && node --check lib/url-policy.js && node --check lib/permissions.js && node --check lib/serial-policy.js && node --check lib/window-state.js && node --check lib/snapshot.js && npm test && npm run typecheck",
     "build:win": "electron-builder --win",
     "build:mac": "electron-builder --mac",
     "build:linux": "electron-builder --linux"

@@ -11,11 +11,12 @@ Slack, Notion and Teams use the same approach. Every role and page works because
 | Main process: window, guards, sign-in, tray, menu, updates, offline, deep links | `main.js` |
 | URL rules (platform origin, external links, deep links, Google) | `lib/url-policy.js` |
 | Permission rules | `lib/permissions.js` |
+| Web Serial rules (door display page, ESP32 USB chips, picker labels) | `lib/serial-policy.js` |
 | Window size/position memory | `lib/window-state.js` |
 | Offline snapshot sanitizer | `lib/snapshot.js` |
 | Preload (sandboxed, minimal bridge) | `preload.js` |
 | Offline page | `offline.html`, `offline.js` |
-| Unit tests (`node --test`) | `test/policy.test.js` |
+| Unit tests (`node --test`) | `test/policy.test.js`, `test/serial-policy.test.js` |
 
 - **Main window** loads `CAMPUSFLEET_WEB_URL` (default `https://campusfleet.vercel.app`). The URL must be https; plain http is accepted only for `localhost`/`127.0.0.1`. `/` is the login page, which sends a signed-in user to their role's home.
 - **Email sign-in (OTP)** is the website's own form. The server sets the `campusfleet_session` cookie in the window's session like in any browser.
@@ -41,6 +42,21 @@ Slack, Notion and Teams use the same approach. Every role and page works because
 - **Offline fleet snapshot** (kept from the previous app): every 5 minutes while signed in, the main process reads `/api/client-state` with the session cookie's JWT as a Bearer token. It strips names, emails, phones and trip codes (`lib/snapshot.js`) and saves the result to `offline-snapshot.json` with a hash of the user id. The offline page shows it read-only with a filter. The snapshot is deleted on sign-out and replaced when a different user signs in.
 - **Deep links**: `campusfleet-desktop://open?path=/portal/ride` opens that platform page. The path must be relative (`/...`, not `//`, no backslashes or control characters, at most 2048 characters) and must not be an `/api/` route. It is resolved against the platform origin and re-checked.
 
+## Door display setup (USB serial)
+
+The website page `/engineer/bus-displays` installs the firmware on an ESP32 door display and sends it its sealed key over USB (Web Serial). In the desktop app:
+
+1. Connect the board with a USB data cable. Charge-only cables carry no data, so the board does not show up.
+2. Open `/engineer/bus-displays` as an engineer and start the install or key step.
+3. The app shows a native list of the connected ESP32 boards with their port names, for example `CP2102N USB to UART Bridge Controller (COM3)`. Click your board. Cancel, Esc and Enter cancel.
+4. If no supported board is connected, the app shows "No ESP32 board found". Check the cable and the driver, then try again.
+
+- **macOS**: the first time, macOS may ask whether CampusFleet may use Bluetooth, because Chromium also looks for Bluetooth serial ports when it lists ports. The board list opens after you answer. CampusFleet never lists Bluetooth ports.
+- **Windows**: CP210x and CH340 drivers usually come from Windows Update. If the board is missing under "Ports (COM & LPT)" in Device Manager, install the driver from Silicon Labs or WCH.
+- **Linux**: your user needs access to `/dev/ttyUSB*` and `/dev/ttyACM*`. On Ubuntu and Debian, run `sudo usermod -aG dialout $USER`, then sign out and back in.
+- Only ESP32 USB-serial chips are listed (vendor ids under "Web Serial" in the security model). Other boards, such as an Arduino, are not offered, and other website pages cannot open the list.
+- To allow another page later (for example an RFID reader page), add its path to `SERIAL_PAGE_PATHS` in `lib/serial-policy.js`, and its chip's vendor id to `ESP_SERIAL_VENDORS` if it is a different chip.
+
 ## Security model
 
 Follows the [Electron security checklist](https://www.electronjs.org/docs/latest/tutorial/security).
@@ -54,7 +70,15 @@ Follows the [Electron security checklist](https://www.electronjs.org/docs/latest
 - **Navigation**: main frames may only show the platform origin (exact scheme, host and port) and platform `blob:` URLs. Any other navigation or server redirect is cancelled. http(s), `mailto:` and `tel:` links open in the default browser; every other scheme (`file:`, `javascript:`, `smb:`, `ms-*:`, ...) is dropped.
 - **Pop-ups** (`window.open`, `target=_blank`): platform URLs open in a child window with the same locked-down settings and guards, so they keep the session. Anything else opens in the default browser or is dropped.
 - **Google**: `accounts.google.com` is blocked in every frame by a `webRequest` rule, besides the navigation guard.
-- **Permissions** (`setPermissionRequestHandler` + `setPermissionCheckHandler`): the platform origin only. It may use notifications, geolocation, camera (video-only `getUserMedia`; microphone and screen capture are refused), fullscreen (bus monitor video player) and clipboard write (copy buttons). Fullscreen and clipboard write go beyond "camera, notifications, geolocation" because those website buttons fail without them. Neither gives device access. Everything else is denied, including USB/HID/serial devices (`setDevicePermissionHandler`). On macOS the system camera prompt is shown first.
+- **Permissions** (`setPermissionRequestHandler` + `setPermissionCheckHandler`): the platform origin only. It may use notifications, geolocation, camera (video-only `getUserMedia`; microphone and screen capture are refused), fullscreen (bus monitor video player) and clipboard write (copy buttons). Fullscreen and clipboard write go beyond "camera, notifications, geolocation" because those website buttons fail without them. Neither gives device access. On macOS the system camera prompt is shown first. Everything else is denied, including WebUSB, WebHID and Web Bluetooth devices. The one exception is Web Serial for the door display setup, below.
+- **Web Serial (door display setup only)**, rules in `lib/serial-policy.js`. A port is opened only when all of these hold:
+  1. `navigator.serial.requestPort()` runs in a platform main frame (exact origin, the same rule as navigation, so plain http only on localhost) whose page is `/engineer/bus-displays` or below it. This is the `serial` permission check. Other pages are refused before any picker appears. The allowed pages are the list `SERIAL_PAGE_PATHS`.
+  2. The port is a USB-serial chip used on ESP32 boards, by USB vendor id: `0x10C4` (Silicon Labs CP210x), `0x1A86` (WCH CH340/CH343/CH9102), `0x0403` (FTDI) or `0x303A` (Espressif native USB). Other chips and Bluetooth serial ports are never listed.
+  3. The user clicks the port in the app's native picker (`select-serial-port`). The picker has one button per board plus Cancel and no default board: Enter and Esc cancel. The app never picks a port by itself, even when only one board is connected.
+
+  After the click, `setDevicePermissionHandler` lets the platform origin open only the ports the user clicked during this run (`open()`, `getPorts()`), at most until the app quits or the page calls `port.forget()`. It refuses every WebUSB and WebHID device. Web Bluetooth stays off because the app has no `select-bluetooth-device` handler, so Electron cancels every request.
+
+  The page rule decides where the picker can appear. It does not separate platform pages from each other: script on the platform origin can change its own URL with `history.pushState`, and Chromium gives the device check only the origin. The security boundaries are the origin, the vendor list and the user's click.
 - **Local pages** are served from a private `cf-shell://local/` scheme, not `file://`, with only three files allowed. They carry the CSP `default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` (header and meta tag). There is no inline script. Data is written with `textContent`.
 - **Secrets**: no tokens are stored by the app. The session is the website's HttpOnly cookie in Chromium's cookie store, encrypted with the OS key store (Keychain, DPAPI, libsecret). The `enableCookieEncryption` fuse turns this on for all platforms. The mobile refresh token from the Google exchange is revoked right away.
 - **Electron fuses** (set at build time): `RunAsNode` off, `NODE_OPTIONS` and `--inspect` ignored, app code only from `app.asar`, no extra `file://` privileges, cookie encryption on.
